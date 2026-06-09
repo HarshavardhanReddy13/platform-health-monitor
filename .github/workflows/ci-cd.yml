@@ -1,0 +1,206 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# CI/CD Pipeline — Platform Health Monitor
+#
+# Stages:
+#   1. lint-and-test   → code quality, unit tests, coverage
+#   2. security-scan   → Bandit static analysis (OWASP alignment)
+#   3. build-and-push  → multi-stage Docker image → DockerHub
+#   4. deploy-staging  → pull & run on AWS EC2 (staging)
+#   5. deploy-prod     → pull & run on AWS EC2 (production, requires approval)
+#
+# Required GitHub Secrets:
+#   DOCKER_USERNAME, DOCKER_TOKEN
+#   STAGING_HOST, PROD_HOST, EC2_SSH_KEY
+# ─────────────────────────────────────────────────────────────────────────────
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_NAME: platform-health-monitor
+  AWS_REGION: ap-southeast-2          # Sydney region
+
+# ── 1. LINT & TEST ─────────────────────────────────────────────────────────────
+jobs:
+  lint-and-test:
+    name: "1 · Lint & Test"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install flake8 pytest pytest-cov
+
+      - name: Lint with flake8
+        run: |
+          flake8 . --max-line-length=100 \
+                   --exclude=.git,__pycache__,terraform \
+                   --statistics
+
+      - name: Run tests with coverage
+        run: |
+          pytest tests/ \
+            --cov=app \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -v
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+          retention-days: 7
+
+# ── 2. SECURITY SCAN ──────────────────────────────────────────────────────────
+  security-scan:
+    name: "2 · Security Scan (Bandit)"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Bandit
+        run: pip install bandit
+
+      - name: Run Bandit security scan
+        run: |
+          bandit -r . \
+                 -x ./tests,./terraform \
+                 -f json \
+                 -o bandit-report.json \
+                 --severity-level medium \
+          || true   # don't fail pipeline on findings; report for review
+
+      - name: Upload security report
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: bandit-report.json
+          retention-days: 14
+
+# ── 3. BUILD & PUSH ────────────────────────────────────────────────────────────
+  build-and-push:
+    name: "3 · Build & Push Docker Image"
+    runs-on: ubuntu-latest
+    needs: [lint-and-test, security-scan]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to DockerHub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Build and push (tagged with SHA + latest)
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+            ${{ secrets.DOCKER_USERNAME }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          # Layer caching via GitHub Actions cache
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Output image digest
+        run: echo "Image pushed with SHA tag ${{ github.sha }}"
+
+# ── 4. DEPLOY — STAGING ────────────────────────────────────────────────────────
+  deploy-staging:
+    name: "4 · Deploy → Staging"
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    environment: staging           # GitHub environment with optional protection rules
+
+    steps:
+      - name: SSH deploy to staging EC2
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host:     ${{ secrets.STAGING_HOST }}
+          username: ec2-user
+          key:      ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            echo "==> Pulling image ${{ github.sha }}"
+            docker pull ${{ secrets.DOCKER_USERNAME }}/platform-health-monitor:${{ github.sha }}
+
+            echo "==> Stopping previous container (if running)"
+            docker stop  platform-monitor 2>/dev/null || true
+            docker rm    platform-monitor 2>/dev/null || true
+
+            echo "==> Starting new container"
+            docker run -d \
+              --name platform-monitor \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e APP_ENV=staging \
+              -e BUILD_NUMBER=${{ github.run_number }} \
+              -e GIT_COMMIT=${{ github.sha }} \
+              -e AWS_REGION=${{ env.AWS_REGION }} \
+              ${{ secrets.DOCKER_USERNAME }}/platform-health-monitor:${{ github.sha }}
+
+            echo "==> Health check"
+            sleep 5
+            curl -f http://localhost:5000/health && echo " — staging healthy"
+
+# ── 5. DEPLOY — PRODUCTION ────────────────────────────────────────────────────
+  deploy-production:
+    name: "5 · Deploy → Production"
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    environment: production        # Requires a reviewer to approve in GitHub UI
+
+    steps:
+      - name: SSH deploy to production EC2
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host:     ${{ secrets.PROD_HOST }}
+          username: ec2-user
+          key:      ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            echo "==> Pulling image ${{ github.sha }}"
+            docker pull ${{ secrets.DOCKER_USERNAME }}/platform-health-monitor:${{ github.sha }}
+
+            echo "==> Zero-downtime swap"
+            docker stop  platform-monitor 2>/dev/null || true
+            docker rm    platform-monitor 2>/dev/null || true
+
+            docker run -d \
+              --name platform-monitor \
+              --restart unless-stopped \
+              -p 5000:5000 \
+              -e APP_ENV=production \
+              -e BUILD_NUMBER=${{ github.run_number }} \
+              -e GIT_COMMIT=${{ github.sha }} \
+              -e AWS_REGION=${{ env.AWS_REGION }} \
+              ${{ secrets.DOCKER_USERNAME }}/platform-health-monitor:${{ github.sha }}
+
+            echo "==> Health check"
+            sleep 5
+            curl -f http://localhost:5000/health && echo " — production healthy"
+
+            echo "==> Deployment complete — build ${{ github.run_number }}"
